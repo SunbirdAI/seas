@@ -171,7 +171,7 @@ def modem(cache):
             r = at(f'AT+CUSD=1,"{BALANCE_CODE}",15', 12)
             m = re.search(r'\+CUSD: \d,"([^"]*)"', r, re.S)
             if m:
-                txt = " ".join(m.group(1).split())
+                txt = decode_ussd(m.group(1))
                 cache["bal_text"], cache["bal_t"] = txt[:200], time.time()
                 cache["bal_at"] = time.strftime("%Y-%m-%d %H:%M", time.localtime())
                 mb = parse_mb(txt)
@@ -183,6 +183,17 @@ def modem(cache):
         d["gsm_balance_text"] = cache.get("bal_text")
         d["gsm_data_mb"] = cache.get("data_mb")
     return d
+
+
+def decode_ussd(raw):
+    """USSD replies come as plain text or, on some networks (e.g. Airtel UG), as UCS-2 hex."""
+    raw = raw.strip()
+    if len(raw) >= 8 and len(raw) % 4 == 0 and re.fullmatch(r"[0-9A-Fa-f]+", raw):
+        try:
+            raw = bytes.fromhex(raw).decode("utf-16-be")
+        except ValueError:
+            pass
+    return " ".join(raw.split())
 
 
 def parse_mb(txt):
