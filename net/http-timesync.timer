@@ -1,0 +1,9 @@
+[Unit]
+Description=Check the clock at boot and every 10 min (only acts if NTP has not synced)
+
+[Timer]
+OnBootSec=20
+OnUnitActiveSec=600
+
+[Install]
+WantedBy=timers.target

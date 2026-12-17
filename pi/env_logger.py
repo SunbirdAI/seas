@@ -55,12 +55,11 @@ session.mount("https://", adapter)
 # -----------------------------------------------------------
 # Check Internet Connection
 # -----------------------------------------------------------
-def is_connected(host="8.8.8.8", port=53, timeout=3):
+def is_connected(host="noise-api.sunbird.ai", port=443, timeout=5):
+    # Test the upload host itself over HTTPS. Some networks (e.g. the Makerere lab) block
+    # outbound DNS to 8.8.8.8:53 while HTTPS works, which made the old check fail.
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
-        sock.connect((host, port))
-        sock.close()
+        socket.create_connection((host, port), timeout=timeout).close()
         return True
     except OSError:
         return False
@@ -133,38 +132,43 @@ def get_db_level(duration=5):
 # -----------------------------------------------------------
 # BME680 Initialization
 # -----------------------------------------------------------
-try:
-    sensor = bme680.BME680(bme680.I2C_ADDR_PRIMARY)
-    logger.info("BME680 on PRIMARY address")
-except (RuntimeError, IOError):
-    sensor = bme680.BME680(bme680.I2C_ADDR_SECONDARY)
-    logger.info("BME680 on SECONDARY address")
+# The BME680 is optional: without it the logger still uploads dB(A), power and system
+# stats, with temperature/pressure/humidity/air quality left empty.
+sensor = None
+for _addr, _name in ((bme680.I2C_ADDR_PRIMARY, "PRIMARY"), (bme680.I2C_ADDR_SECONDARY, "SECONDARY")):
+    try:
+        sensor = bme680.BME680(_addr)
+        logger.info(f"BME680 on {_name} address")
+        break
+    except (RuntimeError, IOError):
+        pass
+if sensor is None:
+    logger.warning("BME680 not found at 0x76 or 0x77; continuing without temperature/humidity/pressure/gas")
 
-sensor.set_humidity_oversample(bme680.OS_2X)
-sensor.set_pressure_oversample(bme680.OS_4X)
-sensor.set_temperature_oversample(bme680.OS_8X)
-sensor.set_filter(bme680.FILTER_SIZE_3)
-sensor.set_gas_status(bme680.ENABLE_GAS_MEAS)
-sensor.set_gas_heater_temperature(320)
-sensor.set_gas_heater_duration(150)
-sensor.select_gas_heater_profile(0)
-
-# Gas Sensor Burn-in
 gas_burn_in = []
-burn_in_time = 30
-logger.info(f"Collecting gas burn-in for {burn_in_time}s...")
-
-start = time.time()
-while time.time() - start < burn_in_time:
-    if sensor.get_sensor_data() and sensor.data.heat_stable:
-        gas_burn_in.append(sensor.data.gas_resistance)
-    time.sleep(1)
-
-gas_baseline = mean(gas_burn_in) if gas_burn_in else None
 hum_baseline = 40.0
 hum_weighting = 0.25
+if sensor is not None:
+    sensor.set_humidity_oversample(bme680.OS_2X)
+    sensor.set_pressure_oversample(bme680.OS_4X)
+    sensor.set_temperature_oversample(bme680.OS_8X)
+    sensor.set_filter(bme680.FILTER_SIZE_3)
+    sensor.set_gas_status(bme680.ENABLE_GAS_MEAS)
+    sensor.set_gas_heater_temperature(320)
+    sensor.set_gas_heater_duration(150)
+    sensor.select_gas_heater_profile(0)
 
-logger.info(f"gas_baseline={gas_baseline:.1f} Ohms")
+    # Gas Sensor Burn-in
+    burn_in_time = 30
+    logger.info(f"Collecting gas burn-in for {burn_in_time}s...")
+    start = time.time()
+    while time.time() - start < burn_in_time:
+        if sensor.get_sensor_data() and sensor.data.heat_stable:
+            gas_burn_in.append(sensor.data.gas_resistance)
+        time.sleep(1)
+
+gas_baseline = mean(gas_burn_in) if gas_burn_in else None
+logger.info(f"gas_baseline={gas_baseline:.1f} Ohms" if gas_baseline else "gas_baseline unavailable")
 
 # -----------------------------------------------------------
 # INA219 (Power Sensor)
@@ -242,7 +246,21 @@ def find_pm25_sensor(baud=9600, timeout=0.25):
         return None
 
 pm25 = find_pm25_sensor()
-ina219 = INA219()
+
+# The INA219 (battery/bus voltage) is optional and its address depends on the board
+# (0x42 on the Waveshare UPS HAT). Try the usual addresses; carry on without it.
+ina219 = None
+for _a in (0x42, 0x40, 0x41, 0x43, 0x44, 0x45):
+    try:
+        _dev = INA219(addr=_a)
+        _dev.getBusVoltage_V()
+        ina219 = _dev
+        logger.info(f"INA219 at 0x{_a:02x}")
+        break
+    except OSError:
+        pass
+if ina219 is None:
+    logger.warning("INA219 not found at 0x40-0x45; power_usage will be empty")
 
 logger.info("All sensors initialized. Starting main loop...")
 
@@ -262,7 +280,7 @@ while True:
         # 2. BME680 readings
         temperature = pressure = humidity = gas_resistance = None
 
-        if sensor.get_sensor_data():
+        if sensor is not None and sensor.get_sensor_data():
             temperature = sensor.data.temperature
             pressure = sensor.data.pressure
             humidity = sensor.data.humidity
@@ -312,7 +330,7 @@ while True:
             system_temperature = None
 
         try:
-            power_usage = ina219.getBusVoltage_V()
+            power_usage = ina219.getBusVoltage_V() if ina219 is not None else None
         except Exception:
             power_usage = None
 

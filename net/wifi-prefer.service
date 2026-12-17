@@ -1,0 +1,6 @@
+[Unit]
+Description=Prefer Wi-Fi over GSM when Wi-Fi has internet
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/wifi-prefer.sh

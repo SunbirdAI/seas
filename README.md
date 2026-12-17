@@ -24,10 +24,13 @@ Use your own unit's name for `--device-id`. It finishes by offering to reboot. I
 1. installs the system and Python packages (TFLite, BME680, INA219 …);
 2. enables I²C / I²S / UART and configures the microphone;
 3. copies the scripts and the model to `/home/pi/environmentsensor/`;
-4. sets 512 MB of swap (the model needs about 200 MB of RAM);
-5. installs and starts two services that restart on failure and start at boot.
+4. sets 512 MB of swap;
+5. installs and starts two services that restart on failure and start at boot;
+6. sets the clock over HTTPS (for networks that block NTP), prefers Wi-Fi and falls back to a SIM7600 in RNDIS mode (`usb0`), and turns off Wi-Fi power saving.
 
-It is safe to run again to update a unit. Add `--with-battery` to also enable the (experimental) battery monitor service, or `--reboot` to skip the prompt.
+It is safe to run again to update a unit. Options: `--with-tailscale` installs Tailscale for remote SSH over Wi-Fi or the SIM (it prints a sign-in link; disable key expiry for the unit afterwards), `--with-battery` enables the (experimental) battery monitor service, `--reboot` skips the prompt.
+
+The sensors are optional at start-up: without a BME680 or INA219 the logger keeps running with those fields empty, and if the microphone is missing or silent the classifier skips the clip (`MIC FAULT` in the log) instead of uploading a label. Note that the API currently rejects an environmental reading with any empty field, so environmental uploads need the BME680 and the microphone together.
 
 Prefer to do it by hand, or something failed? See [docs/manual-install.md](docs/manual-install.md).
 
@@ -45,7 +48,7 @@ You should see `201` after each upload, one environmental and one classification
 | Service | Script | Sends |
 |---|---|---|
 | `seas-env-logger` | [pi/env_logger.py](pi/env_logger.py) | temperature, humidity, pressure, air quality, RAM, CPU temperature, battery voltage, dB(A) |
-| `seas-noise-inference` | [pi/noise_inference.py](pi/noise_inference.py) | predicted noise class + probability |
+| `seas-noise-inference` | [pi/noise_inference.py](pi/noise_inference.py) | `Category (class, AudioSet label)` + category probability, every 10 s clip; no audio |
 | `seas-battery-monitor` | [pi/battery_monitor.py](pi/battery_monitor.py) | optional, off by default |
 
 Per-device settings (device ID, calibration offset) live in `/etc/seas/seas.env`. After editing: `sudo systemctl restart seas-env-logger seas-noise-inference`.
@@ -59,7 +62,8 @@ Per-device settings (device ID, calibration offset) live in `/etc/seas/seas.env`
 ```
 install.sh        one-command installer
 pi/               scripts that run on the sensor
-models/           noise classifier (v3 = YAMNet + TRILL); older versions in models/archive/
+models/           noise classifier v5 (CED-tiny, int8) + AudioSet labels; older versions in models/archive/
+net/              clock sync, Wi-Fi-first / SIM-fallback, Wi-Fi power-save-off
 hardware/         PCB, schematic, enclosure
 docs/             guides
 rain-sensor/      rain detection from audio (separate pipeline)
@@ -70,7 +74,7 @@ legacy/           earlier scripts, kept for reference
 
 - The dB(A) value uses a **provisional** calibration offset (from the microphone datasheet) until each unit is calibrated. See [docs/calibration.md](docs/calibration.md).
 - `power_usage` is currently the battery **voltage**, not watts.
-- Model accuracy is about 67 % on the test set; confidence is low in quiet places.
+- Confidence is low in quiet places; the AudioSet `Silence` label helps flag those clips.
 
 ## License
 

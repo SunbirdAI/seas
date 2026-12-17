@@ -1,0 +1,8 @@
+[Unit]
+Description=Set the clock from an HTTPS Date header when NTP is blocked
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/http-timesync.sh

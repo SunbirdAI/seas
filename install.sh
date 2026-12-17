@@ -12,6 +12,7 @@
 # Options:
 #   --device-id ID   Name this unit reports to the API (e.g. SEAS-4). Asked for if omitted.
 #   --with-battery   Also enable the battery monitor service (off by default, see docs).
+#   --with-tailscale Install Tailscale (remote SSH over Wi-Fi or SIM); prints a sign-in link.
 #   --reboot         Reboot automatically at the end (otherwise you are asked).
 #   -h, --help       Show this help.
 #
@@ -22,6 +23,7 @@ set -euo pipefail
 
 REPO_URL="https://github.com/SunbirdAI/seas"
 DEVICE_ID="${DEVICE_ID:-}"
+WITH_TAILSCALE=0
 WITH_BATTERY=0
 AUTO_REBOOT=0
 
@@ -29,6 +31,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --device-id)    DEVICE_ID="${2:-}"; shift 2 ;;
         --with-battery) WITH_BATTERY=1; shift ;;
+        --with-tailscale) WITH_TAILSCALE=1; shift ;;
         --reboot)       AUTO_REBOOT=1; shift ;;
         -h|--help)      sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown option: $1 (try --help)" >&2; exit 1 ;;
@@ -51,7 +54,7 @@ REAL_HOME=$(getent passwd "$REAL_USER" | cut -d: -f6)
 
 if [[ -z "$DEVICE_ID" ]]; then
     if [[ -r /dev/tty ]]; then
-        read -r -p "Device ID for this unit (e.g. SEAS-4): " DEVICE_ID < /dev/tty
+        { read -r -p "Device ID for this unit (e.g. SEAS-4): " DEVICE_ID < /dev/tty; } 2>/dev/null || true
     fi
 fi
 [[ "$DEVICE_ID" =~ ^[A-Za-z0-9_-]+$ ]] || error "Give a device ID such as SEAS-4:  --device-id SEAS-4"
@@ -59,12 +62,12 @@ fi
 [[ "$(uname -m)" == "armv7l" ]] || warn "Expected 32-bit ARM (armv7l), found $(uname -m); the tflite-runtime wheel may not exist."
 PY_VER=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')
 [[ "$PY_VER" == "3.9" ]] || warn "Expected Python 3.9 (Bullseye), found $PY_VER."
-curl -fsS --max-time 10 -o /dev/null https://noise-api.sunbird.ai/ || warn "Cannot reach noise-api.sunbird.ai (no internet?). Install continues; uploads will fail until it is reachable."
+curl -fsS --max-time 10 -o /dev/null "https://noise-api.sunbird.ai/device_metrics/sound-inference-data/?page_size=1" || warn "Cannot reach noise-api.sunbird.ai (no internet?). Install continues; uploads will fail until it is reachable."
 
 BASE="$REAL_HOME/environmentsensor"
 SCRIPTS_DIR="$BASE/scripts"
 MODELS_DIR="$BASE/quantizedmodels"
-MODEL_FILE="seas_noise_classifier_v3.tflite"
+MODEL_FILE="seas_noise_classifier_v5.tflite"
 info "Installing as '$REAL_USER' for device '$DEVICE_ID' into $BASE"
 
 # -- Find the repo files (next to this script, or download them) ---------------
@@ -78,19 +81,21 @@ fi
 [[ -f "$SRC/models/$MODEL_FILE" ]] || error "Model $MODEL_FILE not found in $SRC/models"
 
 # =============================================================================
-section "1/8  System packages"
+section "1/9  System packages"
 # =============================================================================
 apt-get update -y
 apt-get install -y \
     python3-pip python3-numpy python3-scipy python3-smbus python3-serial \
-    libsndfile1 alsa-utils i2c-tools git curl
+    libsndfile1 libopenblas0 alsa-utils i2c-tools iw git curl
 
 # =============================================================================
-section "2/8  Python packages"
+section "2/9  Python packages"
 # =============================================================================
 # Raspberry Pi OS points pip at piwheels, which has prebuilt 32-bit ARM wheels.
+# numpy is held below 2: tflite-runtime 2.13 is built against numpy 1.x, and the piwheels
+# numpy 2.x wheel also needs libopenblas0. Without the pin, --upgrade pulls numpy 2 in.
 python3 -m pip install --no-input --upgrade \
-    tflite-runtime soundfile requests bme680 \
+    "numpy<2" tflite-runtime soundfile requests bme680 \
     adafruit-circuitpython-pm25 adafruit-circuitpython-ina219
 
 python3 - <<'PYCHECK'
@@ -108,7 +113,7 @@ PYCHECK
 info "Python packages ready."
 
 # =============================================================================
-section "3/8  Sensors and microphone (I2C, UART, I2S)"
+section "3/9  Sensors and microphone (I2C, UART, I2S)"
 # =============================================================================
 CONFIG=/boot/config.txt
 [[ -f /boot/firmware/config.txt ]] && CONFIG=/boot/firmware/config.txt
@@ -135,7 +140,7 @@ else
 # SEAS: I2S MEMS microphone (googlevoicehat overlay)
 pcm.dmic_hw {
     type hw
-    card sndrpigooglevoicehat
+    card sndrpigooglevoi
     channels 2
     format S32_LE
 }
@@ -144,7 +149,7 @@ pcm.dmic_sv {
     slave.pcm dmic_hw
     control {
         name "Boost Capture Volume"
-        card sndrpigooglevoicehat
+        card sndrpigooglevoi
     }
     min_dB -3.0
     max_dB 30.0
@@ -154,13 +159,14 @@ ALSA
 fi
 
 # =============================================================================
-section "4/8  Files"
+section "4/9  Files"
 # =============================================================================
 install -d -o "$REAL_USER" -g "$REAL_USER" "$SCRIPTS_DIR" "$MODELS_DIR" "$BASE/logs" "$BASE/batterydata"
-for f in noise_inference.py env_logger.py battery_monitor.py; do
+for f in noise_inference.py fbank_np.py env_logger.py battery_monitor.py; do
     install -m 755 -o "$REAL_USER" -g "$REAL_USER" "$SRC/pi/$f" "$SCRIPTS_DIR/$f"
 done
 install -m 644 -o "$REAL_USER" -g "$REAL_USER" "$SRC/models/$MODEL_FILE" "$MODELS_DIR/$MODEL_FILE"
+install -m 644 -o "$REAL_USER" -g "$REAL_USER" "$SRC/models/audioset_labels.txt" "$MODELS_DIR/audioset_labels.txt"
 info "Scripts -> $SCRIPTS_DIR,  model -> $MODELS_DIR/$MODEL_FILE"
 
 # One small config file holds the per-device settings (edit it, then restart the services).
@@ -178,7 +184,7 @@ EOF
 fi
 
 # =============================================================================
-section "5/8  Memory (512 MB swap)"
+section "5/9  Memory (512 MB swap)"
 # =============================================================================
 if [[ -f /etc/dphys-swapfile ]]; then
     CUR=$(awk -F= '/^CONF_SWAPSIZE/ {print $2}' /etc/dphys-swapfile)
@@ -197,7 +203,7 @@ else
 fi
 
 # =============================================================================
-section "6/8  Services"
+section "6/9  Services"
 # =============================================================================
 write_service() {   # name, description, script
     cat > "/etc/systemd/system/$1.service" <<EOF
@@ -245,7 +251,39 @@ EOF
 chmod +x /usr/local/bin/seas-status
 
 # =============================================================================
-section "7/8  Start"
+section "7/9  Network: clock, Wi-Fi first / SIM fallback, remote access"
+# =============================================================================
+# Clock from an HTTPS Date header (for networks that block NTP), every boot and hourly.
+install -m 755 "$SRC/net/http-timesync.sh" /usr/local/bin/http-timesync.sh
+install -m 644 "$SRC/net/http-timesync.service" "$SRC/net/http-timesync.timer" /etc/systemd/system/
+# Wi-Fi first, SIM7600 (RNDIS, usb0) as fallback: route metrics + a 30 s internet check.
+if ! grep -q "^interface usb0" /etc/dhcpcd.conf 2>/dev/null; then
+    { echo; cat "$SRC/net/dhcpcd-metrics.conf"; } >> /etc/dhcpcd.conf
+fi
+install -m 755 "$SRC/net/wifi-prefer.sh" /usr/local/bin/wifi-prefer.sh
+install -m 644 "$SRC/net/wifi-prefer.service" "$SRC/net/wifi-prefer.timer" "$SRC/net/wifi-powersave-off.service" /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now http-timesync.timer wifi-prefer.timer wifi-powersave-off.service >/dev/null 2>&1 || true
+info "Clock sync, Wi-Fi-first/SIM-fallback and Wi-Fi power-save-off enabled."
+
+if [[ $WITH_TAILSCALE -eq 1 ]]; then
+    if ! command -v tailscale >/dev/null; then
+        TS=$(curl -fsS https://pkgs.tailscale.com/stable/ | grep -o 'tailscale_[0-9.]*_arm\.tgz' | head -1)
+        [[ -n "$TS" ]] || error "Could not find the Tailscale download"
+        TMP=$(mktemp -d); curl -fsSL -o "$TMP/$TS" "https://pkgs.tailscale.com/stable/$TS"
+        tar xzf "$TMP/$TS" -C "$TMP"; D="$TMP/${TS%.tgz}"
+        install -m 755 "$D/tailscale" "$D/tailscaled" /usr/local/bin/
+        sed 's#/usr/sbin/tailscaled#/usr/local/bin/tailscaled#' "$D/systemd/tailscaled.service" > /etc/systemd/system/tailscaled.service
+        printf 'PORT="41641"\nFLAGS=""\n' > /etc/default/tailscaled
+        systemctl daemon-reload; systemctl enable --now tailscaled
+    fi
+    # accept-dns=false: keep the network's DNS so name lookups follow Wi-Fi/SIM failover.
+    info "Tailscale: open the link below to add this unit, then disable key expiry in the admin console."
+    tailscale up --ssh --hostname "$(echo "$DEVICE_ID" | tr 'A-Z' 'a-z')" --accept-dns=false || warn "tailscale up did not finish; run it again later."
+fi
+
+# =============================================================================
+section "8/9  Start"
 # =============================================================================
 if arecord -l 2>/dev/null | grep -qi googlevoicehat && [[ $NEED_REBOOT -eq 0 ]]; then
     systemctl restart "${SERVICES[@]}"
@@ -256,7 +294,7 @@ else
 fi
 
 # =============================================================================
-section "8/8  Done"
+section "9/9  Done"
 # =============================================================================
 cat <<EOF
 
@@ -272,7 +310,7 @@ if [[ $NEED_REBOOT -eq 1 ]]; then
     if [[ $AUTO_REBOOT -eq 1 ]]; then
         echo "Rebooting in 5 s..."; sleep 5; reboot
     elif [[ -r /dev/tty ]]; then
-        read -r -p "Reboot now to finish setup? [Y/n] " ans < /dev/tty
+        { read -r -p "Reboot now to finish setup? [Y/n] " ans < /dev/tty; } 2>/dev/null || ans=n
         [[ "${ans:-Y}" =~ ^[Yy] ]] && reboot || echo "Remember to reboot: sudo reboot"
     else
         echo "Reboot to finish setup:  sudo reboot"
