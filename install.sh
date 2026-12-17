@@ -13,6 +13,8 @@
 #   --device-id ID   Name this unit reports to the API (e.g. SEAS-4). Asked for if omitted.
 #   --with-battery   Also enable the battery monitor service (off by default, see docs).
 #   --with-tailscale Install Tailscale (remote SSH over Wi-Fi or SIM); prints a sign-in link.
+#   --dashboard-url URL --dashboard-key KEY
+#                    Send a health report every 10 min to a monitoring dashboard (optional).
 #   --reboot         Reboot automatically at the end (otherwise you are asked).
 #   -h, --help       Show this help.
 #
@@ -24,6 +26,8 @@ set -euo pipefail
 REPO_URL="https://github.com/SunbirdAI/seas"
 DEVICE_ID="${DEVICE_ID:-}"
 WITH_TAILSCALE=0
+DASH_URL=""
+DASH_KEY=""
 WITH_BATTERY=0
 AUTO_REBOOT=0
 
@@ -32,6 +36,8 @@ while [[ $# -gt 0 ]]; do
         --device-id)    DEVICE_ID="${2:-}"; shift 2 ;;
         --with-battery) WITH_BATTERY=1; shift ;;
         --with-tailscale) WITH_TAILSCALE=1; shift ;;
+        --dashboard-url) DASH_URL="${2:-}"; shift 2 ;;
+        --dashboard-key) DASH_KEY="${2:-}"; shift 2 ;;
         --reboot)       AUTO_REBOOT=1; shift ;;
         -h|--help)      sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown option: $1 (try --help)" >&2; exit 1 ;;
@@ -162,7 +168,7 @@ fi
 section "4/9  Files"
 # =============================================================================
 install -d -o "$REAL_USER" -g "$REAL_USER" "$SCRIPTS_DIR" "$MODELS_DIR" "$BASE/logs" "$BASE/batterydata"
-for f in noise_inference.py fbank_np.py env_logger.py battery_monitor.py; do
+for f in noise_inference.py fbank_np.py env_logger.py battery_monitor.py health_reporter.py; do
     install -m 755 -o "$REAL_USER" -g "$REAL_USER" "$SRC/pi/$f" "$SCRIPTS_DIR/$f"
 done
 install -m 644 -o "$REAL_USER" -g "$REAL_USER" "$SRC/models/$MODEL_FILE" "$MODELS_DIR/$MODEL_FILE"
@@ -265,6 +271,17 @@ install -m 644 "$SRC/net/wifi-prefer.service" "$SRC/net/wifi-prefer.timer" "$SRC
 systemctl daemon-reload
 systemctl enable --now http-timesync.timer wifi-prefer.timer wifi-powersave-off.service >/dev/null 2>&1 || true
 info "Clock sync, Wi-Fi-first/SIM-fallback and Wi-Fi power-save-off enabled."
+
+# Optional health report to a monitoring dashboard (key kept in /etc/seas/dashboard.env, root only).
+install -m 644 "$SRC/net/seas-health.service" "$SRC/net/seas-health.timer" /etc/systemd/system/
+if [[ -n "$DASH_URL" && -n "$DASH_KEY" ]]; then
+    umask 077; printf 'SEAS_DASH_URL=%s\nSEAS_DASH_KEY=%s\n' "$DASH_URL" "$DASH_KEY" > /etc/seas/dashboard.env; umask 022
+fi
+systemctl daemon-reload
+if [[ -f /etc/seas/dashboard.env ]]; then
+    systemctl enable --now seas-health.timer >/dev/null 2>&1 || true
+    info "Health reports every 10 min -> $(grep -oP '(?<=SEAS_DASH_URL=).*' /etc/seas/dashboard.env)"
+fi
 
 if [[ $WITH_TAILSCALE -eq 1 ]]; then
     if ! command -v tailscale >/dev/null; then

@@ -1,0 +1,11 @@
+[Unit]
+Description=SEAS health report to the monitoring dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/seas/seas.env
+EnvironmentFile=-/etc/seas/dashboard.env
+ExecStart=/usr/bin/python3 /home/pi/environmentsensor/scripts/health_reporter.py
+TimeoutStartSec=120
